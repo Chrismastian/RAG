@@ -2,7 +2,9 @@
 auth.py — Fase 4 (prasyarat): token -> identitas terotentikasi
 """
 
+
 from __future__ import annotations
+
 
 import json
 import os
@@ -10,9 +12,17 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
+
 from access_control import normalize_role
 
+
 USERS_FILE = Path(__file__).parent.parent / "data" / "users.json"
+
+
+# user_id untuk token lama Fase 2 (token bersama milik n8n). BUKAN orang tertentu.
+LEGACY_USER_ID = "n8n-legacy"
+
+
 
 
 @dataclass(frozen=True)  # frozen = tidak bisa diubah setelah dibuat
@@ -22,9 +32,13 @@ class Identity:
     role: str
 
 
+
+
 def _load_users() -> list[dict]:
     with open(USERS_FILE, encoding="utf-8") as f:
         return json.load(f)["users"]
+
+
 
 
 def _same(a: str, b: str) -> bool:
@@ -32,12 +46,14 @@ def _same(a: str, b: str) -> bool:
     return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
+
+
 def authenticate(token: str) -> Identity | None:
     """Kembalikan Identity kalau token dikenal, None kalau tidak."""
     if not token:
         return None
 
-    found: Identity | None = None
+    found = None  # <-- Inisialisasi variabel found
 
     # Sengaja memeriksa SEMUA kandidat tanpa berhenti di yang pertama cocok,
     # supaya waktu respons tidak membocorkan "token ini milik user urutan ke berapa".
@@ -53,6 +69,6 @@ def authenticate(token: str) -> Identity | None:
     # Token lama Fase 2 tetap diterima, tapi dipetakan ke role PALING RENDAH.
     legacy = os.environ.get("WEBHOOK_API_TOKEN", "").strip()
     if legacy and _same(token, legacy):
-        found = found or Identity("n8n-legacy", "n8n (token lama Fase 2)", "employee")
+        found = found or Identity(LEGACY_USER_ID, "n8n (token lama Fase 2)", "employee")
 
     return found

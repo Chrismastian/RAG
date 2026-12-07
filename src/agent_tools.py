@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import approvals
+import n8n_client
 from auth import Identity
 
 logger = logging.getLogger("agent_tools")
@@ -37,6 +38,9 @@ class ToolContext:
     """Konteks eksekusi. Dibuat oleh SERVER (dari token), tidak pernah oleh model."""
     identity: Identity
     bot: Any   # RagChatBot (atau tiruan di tes) -- dipakai tool search_policy
+    # Hanya terisi saat aksi dieksekusi SETELAH approval (diisi resolve_approval, bukan model):
+    approval_id: str | None = None
+    approved_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,20 +115,35 @@ def _precheck_leave(args: dict) -> str | None:
 
 def _do_submit_leave(ctx: ToolContext, args: dict) -> str:
     """
-    EFEK NYATA aksi. Fungsi ini TIDAK dipanggil dari alur agent -- hanya dari
-    resolve_approval() setelah disetujui. (Langkah 6: diganti panggilan ke n8n.)
+    EFEK NYATA aksi. TIDAK dipanggil dari alur agent -- hanya dari resolve_approval()
+    setelah disetujui. Urutan: n8n dulu (bisa gagal), baru catatan lokal; kalau n8n gagal,
+    exception naik dan approval berstatus 'failed' (tidak ada catatan setengah jadi).
     """
+    terkirim = n8n_client.send_leave_approved({
+        "approval_id": ctx.approval_id,          # kunci idempotensi
+        "requester_id": ctx.identity.user_id,
+        "requester_name": ctx.identity.name,
+        "start_date": args["start_date"],
+        "end_date": args["end_date"],
+        "reason": args["reason"],
+        "approved_by": ctx.approved_by,
+    })
+
     LEAVE_REQUESTS_FILE.parent.mkdir(parents=True, exist_ok=True)
     baris = {
+        "approval_id": ctx.approval_id,
         "requester": ctx.identity.user_id,
         "start_date": args["start_date"],
         "end_date": args["end_date"],
         "reason": args["reason"],
+        "approved_by": ctx.approved_by,
+        "n8n_notified": terkirim,
         "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     with open(LEAVE_REQUESTS_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(baris, ensure_ascii=False) + "\n")
-    return f"Cuti {args['start_date']} s/d {args['end_date']} untuk {ctx.identity.user_id} tercatat."
+    return (f"Cuti {args['start_date']} s/d {args['end_date']} untuk {ctx.identity.user_id} tercatat"
+            + (" dan n8n sudah diberi tahu." if terkirim else " (n8n tidak dikonfigurasi)."))
 
 
 # --------------------------- Registry ---------------------------
@@ -283,9 +302,13 @@ def resolve_approval(approval_id: str, approver: Identity, approve: bool) -> dic
 
     tool = TOOLS[rec["tool"]]
     pemohon = Identity(rec["requester_id"], rec["requester_name"], rec["requester_role"])
+    ctx = ToolContext(identity=pemohon, bot=None, approval_id=rec["id"], approved_by=approver.user_id)
     try:
-        hasil = tool.handler(ToolContext(identity=pemohon, bot=None), rec["args"])
+        hasil = tool.handler(ctx, rec["args"])
         return approvals.finish(approval_id, True, hasil)
+    except n8n_client.N8nError as exc:       # pesan N8nError aman: tanpa URL/secret
+        logger.warning("Eksekusi %s gagal di n8n: %s", approval_id, exc)
+        return approvals.finish(approval_id, False, f"Eksekusi gagal: {exc}")
     except Exception:  # noqa: BLE001
         logger.exception("Eksekusi %s gagal setelah disetujui", approval_id)
         return approvals.finish(approval_id, False, "Eksekusi gagal.")

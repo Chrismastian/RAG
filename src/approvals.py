@@ -28,7 +28,11 @@ _LOCK = threading.Lock()   # endpoint FastAPI berjalan di banyak thread
 
 
 class ApprovalError(Exception):
-    """Aksi approval ditolak oleh aturan (bukan bug)."""
+    """Aksi approval ditolak oleh aturan (bukan bug). `kind` dipetakan ke kode HTTP oleh webhook."""
+
+    def __init__(self, message: str, kind: str = "invalid") -> None:
+        super().__init__(message)
+        self.kind = kind   # forbidden | not_found | conflict | limit | invalid
 
 
 def _now() -> str:
@@ -57,7 +61,7 @@ def create_pending(requester: Identity, tool: str, args: dict) -> dict:
             if r["requester_id"] == requester.user_id and r["status"] == "pending"
         )
         if jumlah_pending >= MAX_PENDING_PER_USER:
-            raise ApprovalError("Terlalu banyak permintaan yang masih menunggu persetujuan.")
+            raise ApprovalError("Terlalu banyak permintaan yang masih menunggu persetujuan.", "limit")
 
         approval_id = "apr-" + secrets.token_hex(4)
         data[approval_id] = {
@@ -82,19 +86,40 @@ def get(approval_id: str) -> dict | None:
         return _load().get(approval_id)
 
 
+def list_visible(viewer: Identity, status: str | None = None) -> list[dict]:
+    """Approver melihat semua; user biasa hanya permintaan miliknya sendiri."""
+    with _LOCK:
+        rows = list(_load().values())
+    rows = [r for r in rows if can_approve(viewer.role) or r["requester_id"] == viewer.user_id]
+    if status:
+        rows = [r for r in rows if r["status"] == status]
+    return sorted(rows, key=lambda r: r["created_at"])
+
+
+def get_visible(approval_id: str, viewer: Identity) -> dict | None:
+    """None kalau tidak ada ATAU bukan hak viewer -- keduanya sengaja tak dibedakan."""
+    rec = get(approval_id)
+    if rec and (can_approve(viewer.role) or rec["requester_id"] == viewer.user_id):
+        return rec
+    return None
+
+
 def decide(approval_id: str, approver: Identity, approve: bool) -> dict:
     """Setujui/tolak. Aturan di sini -- BUKAN di prompt, BUKAN di model."""
+    # Cek WEWENANG dulu, baru cek keberadaan: non-approver mendapat 403 apa pun ID-nya
+    # (tak bisa dipakai untuk menebak ID mana yang ada).
+    if not can_approve(approver.role):
+        raise ApprovalError("Role Anda tidak berwenang menyetujui.", "forbidden")
+
     with _LOCK:
         data = _load()
         rec = data.get(approval_id)
         if rec is None:
-            raise ApprovalError("Permintaan tidak ditemukan.")
-        if not can_approve(approver.role):
-            raise ApprovalError("Role Anda tidak berwenang menyetujui.")
+            raise ApprovalError("Permintaan tidak ditemukan.", "not_found")
         if approver.user_id == rec["requester_id"]:
-            raise ApprovalError("Tidak boleh menyetujui permintaan sendiri.")
+            raise ApprovalError("Tidak boleh menyetujui permintaan sendiri.", "forbidden")
         if rec["status"] != "pending":
-            raise ApprovalError(f"Permintaan sudah berstatus '{rec['status']}'.")   # cegah replay
+            raise ApprovalError(f"Permintaan sudah berstatus '{rec['status']}'.", "conflict")   # cegah replay
 
         rec["status"] = "approved" if approve else "rejected"
         rec["decided_by"] = approver.user_id
