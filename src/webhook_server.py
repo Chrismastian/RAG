@@ -101,11 +101,6 @@ class AskRequest(BaseModel):
 
 class AskResponse(BaseModel):
     answer: str
-    provider: str | None
-    warnings: list[str]
-
-class AskResponse(BaseModel):
-    answer: str
     role: str
     provider: str | None
     warnings: list[str]

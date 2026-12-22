@@ -63,6 +63,37 @@ Setiap fase pengembangan sistem ini dicatat sebagai satu entri di sini, sesuai `
 **Risiko yang ditangani:** data leakage lintas-role. Data sensitif tidak pernah masuk prompt LLM untuk role yang tidak berhak.
 **Batasan yang diakui:** role masih berupa parameter tepercaya; belum ada autentikasi per-pengguna. Webhook belum meneruskan role (default `employee`).
 
+## [v0.4-agent-tool-calling] — Fase 4: AI Agent dengan Tool/Function Calling — 2026-11-29
+
+### Ditambahkan
+- `src/auth.py` — token per-user → `Identity(user_id, name, role)`. Token lama Fase 2 tetap diterima tapi dipetakan ke `n8n-legacy` / role `employee`. Perbandingan token `secrets.compare_digest` (byte-level, karena versi `str` error untuk non-ASCII), dan semua kandidat diperiksa tanpa berhenti di yang pertama cocok.
+- `src/agent.py` — loop agent (LLM ↔ tool) dengan batas keras `MAX_STEPS=5`, `MAX_TOOL_CALLS=6`, `MAX_SECONDS=60`; `AgentResult` memuat `stopped_reason`, jumlah langkah, provider, dan daftar tool call.
+- `src/agent_tools.py` — registry 4 tool (`search_policy`, `get_leave_balance`, `lookup_leave_balance`, `submit_leave_request`) dengan allowlist role, JSON Schema argumen, precheck aturan bisnis, `risk`, dan **approval gate**; plus `resolve_approval()` yang dipanggil endpoint HR (bukan tool).
+- `src/approvals.py` — store approval (`logs/approvals.json`), transisi satu arah `pending → approved → executed|failed` / `rejected`, larangan setuju-sendiri, larangan approve ulang, batas 5 pending per user.
+- `src/audit.py` — audit trail append-only (`logs/agent_audit.jsonl`), satu `request_id` per permintaan, teks dipotong (`clip`), token/secret tidak pernah dicatat.
+- `src/n8n_client.py` — pemanggil webhook n8n pasca-approval: URL dari `.env` (bukan dari model), `X-Webhook-Secret` wajib (fail-closed), `allow_redirects=False`, `Idempotency-Key` = `approval_id`.
+- `data/users.json`, `data/leave_balances.json` — identitas uji (2 employee + 1 HR) dan saldo cuti fiktif.
+- Uji: `test_auth_roles.py` (5), `test_agent_tools.py` (10), `test_approvals.py` (10), `test_agent.py` (14), `test_agent_api.py` (13) — semuanya lulus tanpa server & tanpa API key.
+
+### Dimodifikasi
+- `src/llm_fallback.py` — tambah `chat_with_tools()` (`tools` + `tool_choice: "auto"`), struktur fallback antar-provider tetap sama.
+- `src/webhook_server.py` — endpoint baru `POST /agent`, `GET /approvals`, `GET /approvals/{id}`, `POST /approvals/{id}/approve|reject`; `/ask` sekarang meneruskan `role` hasil otentikasi token (bukan selalu `employee`); rate limit jadi **per user** (`/agent` 5 req/60 detik, endpoint lain 10 req/60 detik).
+- `src/access_control.py` — tambah `APPROVER_ROLES = {"hr"}` + `can_approve()`.
+- `.env.example` — tambah `TOKEN_EMP_001`, `TOKEN_EMP_002`, `TOKEN_HR_001`, `N8N_LEAVE_WEBHOOK_URL`, `N8N_SHARED_SECRET`.
+- `README.md` — arsitektur Fase 4, tabel risiko baru, batasan Fase 4, cara menjalankan, troubleshooting, FAQ desain.
+
+### Skill yang dikuasai di fase ini
+- **Agent/tool calling:** format `tool_calls` + pesan `role: "tool"`, loop berbatas, normalisasi tool call antar-provider
+- **Security:** allowlist + validasi skema sebagai pertahanan (output LLM = input tak terpercaya), approval gate untuk aksi ireversibel, identitas dari server bukan dari argumen model, TOCTOU (argumen dibekukan), anti-replay & anti-self-approval, SSRF (URL hanya dari konfigurasi), fail-closed untuk secret
+- **Auditability:** jejak per `request_id` yang bisa menjawab "siapa meminta apa, tool apa yang dipanggil, apa yang ditolak"
+
+### Catatan
+- Store approval & antrean = file JSON lokal + `threading.Lock`; cukup single-instance, belum multi-proses
+- Pengajuan cuti yang disetujui **dicatat**, tetapi belum memotong `leave_balances.json` (di luar cakupan)
+- `MAX_STEPS=5` bisa memotong tugas kompleks — disengaja untuk membatasi biaya/latensi
+- CLI `src/agent.py` sengaja tanpa token (alat developer lokal, memilih identitas dari `users.json`); hanya endpoint HTTP yang menegakkan identitas
+
+
 <!--
 Template entri untuk fase berikutnya:
 

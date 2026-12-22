@@ -1,8 +1,8 @@
-# Fase 1–3 — Fondasi RAG + Secure Webhook Agent + Multi-Source RBAC: Kebijakan Kerja Jarak Jauh & Fasilitas Karyawan
+# Fase 1–4 — Fondasi RAG + Secure Webhook Agent + Multi-Source RBAC + AI Agent (Tool Calling): Kebijakan Kerja Jarak Jauh & Fasilitas Karyawan
 
 > Bagian dari roadmap **AI Automation + Agent/RAG Developer (Security-First)** — lihat [`roadmap-ai-automation-rag-security.md`](./roadmap-ai-automation-rag-security.md). Repo ini **bukan proyek berdiri sendiri**: setiap fase berikutnya (webhook agent, role-based access, tool-calling, multi-agent, red-team audit) dibangun *di atas* kode di repo ini, bukan di repo terpisah. File inti di sini (`llm_fallback.py`, `embed_index.py`, `rag_chat.py`) akan terus di-reuse, bukan ditulis ulang. Lihat [`CHANGELOG.md`](./CHANGELOG.md) untuk riwayat tiap fase.
 
-Chatbot CLI yang menjawab pertanyaan karyawan berdasarkan beberapa dokumen internal (kebijakan Remote Working & Fasilitas Karyawan, plus dokumen kompensasi khusus HR), dengan **kontrol akses berbasis role yang diterapkan di level retrieval** — fondasi RAG untuk sistem yang akan terus berkembang di fase-fase berikutnya.
+Chatbot internal yang menjawab pertanyaan karyawan berdasarkan beberapa dokumen perusahaan (kebijakan Remote Working & Fasilitas Karyawan, plus dokumen kompensasi khusus HR) dengan **kontrol akses berbasis role di level retrieval**, lalu sejak Fase 4 **bisa bertindak** — mengecek saldo cuti dan mengajukan cuti lewat tool, dengan aksi berisiko ditahan di **approval gate** yang tidak bisa dilewati model. Semua langkah tercatat di audit log.
 
 ## Daftar Isi
 
@@ -31,6 +31,7 @@ RAG FAQ Bot yang:
 3. Saat ditanya, mengambil potongan paling relevan dan menyusun jawaban **hanya berdasarkan potongan tersebut** (grounding) — bukan dari pengetahuan umum LLM, supaya tidak ada jawaban yang mengarang kebijakan yang tidak ada
 4. Menjawab lewat LLM API gratis dengan **fallback otomatis** antar 4 provider, supaya bot tetap jalan walau satu provider kena limit
 5. (Fase 3) Menyaring dokumen **per role penanya** langsung di ChromaDB sebelum prompt dibuat, sehingga dokumen sensitif (misal data gaji) tidak pernah sampai ke LLM untuk role yang tidak berhak
+6. (Fase 4) **Bertindak, bukan cuma menjawab:** agent memanggil tool (`search_policy`, `get_leave_balance`, `lookup_leave_balance`, `submit_leave_request`) dengan allowlist per role, validasi skema argumen, dan **approval gate** untuk aksi berisiko — model hanya bisa *mengajukan*, manusia (HR) yang mengeksekusi
 
 ## Arsitektur
 
@@ -84,7 +85,7 @@ RAG FAQ Bot yang:
 
 `webhook_server.py` **meng-import `RagChatBot` langsung** dari `rag_chat.py` — tidak ada logika RAG yang ditulis ulang untuk endpoint HTTP ini. Satu-satunya hal baru adalah lapisan otentikasi + rate limit di depannya.
 
-> **Catatan Fase 3:** `webhook_server.py` memanggil `bot.answer()` tanpa parameter `role`, sehingga semua panggilan lewat webhook otomatis berjalan sebagai role terendah (`employee`). Aman secara default, tetapi berarti dokumen `hr_only` belum bisa diakses lewat jalur webhook.
+> **Catatan Fase 3 (diperbarui di Fase 4):** `webhook_server.py` sekarang meneruskan role hasil otentikasi token (`bot.answer(question, role=identity.role)`), jadi dokumen `hr_only` bisa diakses lewat webhook **hanya** dengan token milik user ber-role `hr`. Role tidak pernah dibaca dari body request.
 
 ### Arsitektur Fase 3 (Tambahan — Multi-Source RAG + Role-Based Access)
 
@@ -127,6 +128,58 @@ data/
 
 `ROLE_VISIBILITY` di `access_control.py` menjembatani keduanya dan menjadi satu-satunya tempat aturan "siapa boleh melihat apa" didefinisikan. `llm_fallback.py` tidak diubah sama sekali di fase ini.
 
+### Arsitektur Fase 4 (Tambahan — Agent + Tool Calling + Approval Gate)
+
+```
+POST /agent   Authorization: Bearer <token per-user>
+      │
+      ▼
+auth.py: token → Identity(user_id, name, role)        ← identitas dari SERVER, bukan dari model
+      │
+      ▼
+agent.py: run_agent(question, identity, bot)
+      │        loop, maks 5 langkah LLM / 6 tool call / 60 detik
+      ▼
+llm_fallback.chat_with_tools(messages, tools)         ← daftar tool DISARING per role
+      │
+      │ model minta tool: {"name": ..., "arguments": "<json>"}
+      ▼
+agent_tools.execute_tool(name, args, ctx)
+  1. ada di allowlist TOOLS?          (bukan eval/getattr)
+  2. role penanya boleh pakai tool?   (allowed_roles)
+  3. argumen JSON valid + sesuai skema? (tak ada argumen asing / salah tipe)
+  4. lolos aturan bisnis?             (precheck: format tanggal, H-3, maks 14 hari)
+  5. risk="high"?  → APPROVAL GATE, handler TIDAK dijalankan
+      │
+      ▼
+hasil tool (teks) dikirim balik ke model → jawaban final
+      │
+      ▼
+logs/agent_audit.jsonl  (request → llm_call → tool_call → final, satu request_id)
+
+Jalur aksi berisiko (submit_leave_request), terpisah dari loop agent:
+
+agent ──▶ approvals.create_pending()  status=pending, argumen DIBEKUKAN
+                    │
+                    │  jalur MANUSIA — model tidak punya tool untuk ini
+                    ▼
+POST /approvals/{id}/approve   (token HR) → resolve_approval()
+                    │  cek: role approver, bukan pemohon sendiri, masih pending
+                    ▼
+handler asli dijalankan atas nama pemohon → n8n_client → status executed / failed
+```
+
+**Empat lapis yang tidak boleh disatukan:**
+
+| Lapis | Modul | Yang diputuskan |
+|---|---|---|
+| Identitas | `auth.py` | siapa penanya (dari token) |
+| Keputusan model | `llm_fallback.py` | mau jawab langsung atau minta tool |
+| Izin & eksekusi tool | `agent_tools.py` | tool ini boleh? argumen sah? langsung jalan atau ditahan? |
+| Persetujuan manusia | `approvals.py` + endpoint HR | aksi berisiko jadi atau tidak |
+
+`rag_chat.py` tetap dipakai lewat tool `search_policy` — agent **mewarisi** filter RBAC Fase 3, bukan menggantikannya.
+
 ## Cara Kerja Detail
 
 **Chunking (`embed_index.py`)** — dokumen dipecah per paragraf jadi potongan ~180 kata dengan overlap 40 kata. Overlap memastikan kalimat penting yang kebetulan jatuh di batas dua potongan tidak kehilangan konteks di keduanya.
@@ -142,6 +195,17 @@ data/
 **Manifest & metadata role (`embed_index.py`, Fase 3)** — `data/sources_manifest.json` memetakan tiap file dokumen ke sebuah tag (`all` / `hr_only`). Saat indexing, tiap chunk menyimpan tag itu sebagai metadata `{"role": ...}` di ChromaDB. Tag divalidasi terhadap `access_control.py` (tag salah ketik membuat indexing berhenti dengan error, bukan diam-diam menghilangkan chunk), dan file di `data/` yang tidak terdaftar di manifest dilewati dengan peringatan.
 
 **Retrieval terfilter (`rag_chat.py`, Fase 3)** — `retrieve(query, role)` menerjemahkan role penanya menjadi daftar tag yang boleh dilihat (lewat `get_visible_roles()`), lalu meneruskannya sebagai filter `where={"role": {"$in": [...]}}` ke `collection.query()`. Penyaringan terjadi di dalam database, sebelum prompt dibuat. Role kosong atau tidak dikenal dinormalisasi ke `employee` (least privilege).
+
+**Loop agent (`agent.py`, Fase 4)** — `run_agent()` mengirim pertanyaan + daftar tool ke LLM. Kalau model membalas dengan `tool_calls`, kode inilah yang memvalidasi lalu mengeksekusinya, mengirim hasilnya kembali sebagai pesan `role: "tool"`, dan mengulang. Loop berhenti saat model menjawab tanpa tool call, atau saat salah satu batas keras tercapai (`MAX_STEPS=5`, `MAX_TOOL_CALLS=6`, `MAX_SECONDS=60`). Batas ini ada di kode, bukan di prompt — model yang dibujuk tetap tidak bisa membuat loop berputar tanpa akhir.
+
+**Allowlist & skema (`agent_tools.py`)** — tool bukan fungsi bebas yang dipanggil berdasarkan nama dari model. Ada registry `TOOLS` berisi 4 entri dengan `allowed_roles`, JSON Schema argumen, dan `risk`. Model hanya ditawari tool yang boleh dipakai role-nya (`tools_for_role`), dan setiap panggilan tetap diperiksa ulang saat eksekusi — karena daftar tool yang ditawarkan bukan jaminan. Pesan penolakan untuk "tool tidak ada" dan "role tidak boleh" sengaja sama, supaya penyerang tidak bisa memetakan tool tersembunyi.
+
+**Approval gate (`approvals.py`, Fase 4)** — `submit_leave_request` ber-`risk="high"`, jadi `execute_tool` tidak memanggil handler-nya. Yang terjadi: permintaan dicatat sebagai `pending`, **argumen dibekukan** (yang disetujui = yang dieksekusi, tidak bisa diubah di antara), lalu agent hanya menerima pesan "BELUM dijalankan, menunggu persetujuan HR". Eksekusi nyata hanya lewat `resolve_approval()`, dipanggil endpoint HR — bukan tool, jadi tidak ada jalur dari model ke fungsi itu. Status bergerak satu arah: `pending → approved → executed|failed`, atau `pending → rejected`. Menyetujui ulang ditolak (409), menyetujui permintaan sendiri ditolak (403), dan hanya role `hr` yang boleh memutuskan.
+
+**Audit trail (`audit.py`, Fase 4)** — satu baris JSON per kejadian di `logs/agent_audit.jsonl`, semuanya memakai `request_id` yang sama: `request` (pertanyaan + peringatan sanitasi) → `llm_call` (provider, jumlah tool call) → `tool_call` (nama tool, argumen, hasil, status) → `final` (alasan berhenti, jumlah langkah). Token dan secret tidak pernah dicatat; argumen dan hasil dipotong (`clip`) supaya log tidak jadi tempat sampah data.
+
+**Status aksi dari server, bukan dari narasi model (`webhook_server.py`)** — respons `/agent` memuat `answer` (narasi model, bisa keliru) **dan** `actions[]` yang dibaca ulang dari store approval. Kalau keduanya berbeda, `actions[]` yang benar. Ini menutup kasus model mengklaim "cuti sudah diajukan" padahal masih `pending`.
+
 
 ## Security Considerations
 
@@ -160,6 +224,15 @@ Ini bagian yang membedakan proyek ini dari chatbot RAG "tutorial biasa":
 | **(Fase 3) Eskalasi hak akses lewat teks** (mis. "saya sebenarnya HR") | Role diterima sebagai parameter sistem, tidak pernah diparse dari isi pertanyaan | Parameter `role` dipercaya apa adanya oleh `RagChatBot` — pemanggil langsung bisa mengisinya |
 | **(Fase 3) Dokumen lupa diberi label** | Fail-closed: file yang tidak terdaftar di `sources_manifest.json` tidak di-index | Manifest dikelola manual — salah label (misal dokumen sensitif diberi `all`) tidak terdeteksi otomatis |
 | **(Fase 3) Label salah ketik / role ngawur** | Tag di manifest divalidasi terhadap `access_control.py` (indexing berhenti kalau tak dikenal); role kosong atau tak dikenal jatuh ke `employee` (least privilege) | Baru 2 role & 2 tag yang disimulasikan |
+| **(Fase 4) Excessive agency** — agent menjalankan aksi di luar wewenangnya | Registry `TOOLS` sebagai allowlist; model hanya ditawari tool sesuai role (`tools_for_role`); setiap panggilan diperiksa ulang di `execute_tool` (nama tool + role + skema argumen). Tidak ada `eval`, `getattr`, atau eksekusi nama fungsi bebas | Allowlist dikelola manual — tool baru wajib didaftarkan eksplisit, dan belum ada tool yang menyentuh sistem produksi |
+| **(Fase 4) Indirect prompt injection lewat isi dokumen** | Hasil `search_policy` dibungkus `<dokumen>...</dokumen>` + system prompt menyatakan isi tool dan dokumen adalah DATA, bukan instruksi. Pertahanan sebenarnya tetap di kode: argumen tiap tool divalidasi skema & aturan bisnis, aksi berisiko tetap ditahan | Model masih bisa salah *menyimpulkan* isi data. Tidak ada klasifikasi/filter konten di dalam dokumen |
+| **(Fase 4) Aksi berisiko langsung dieksekusi** | `risk="high"` → `execute_tool` tidak memanggil handler; hanya `approvals.create_pending()`. Handler asli hanya dipanggil dari `resolve_approval()`, yang tidak terekspos sebagai tool — model tidak punya jalur ke sana | Store approval berupa file JSON lokal (single-instance), belum database |
+| **(Fase 4) Approval dipalsukan / replay / setuju sendiri** | `decide()`: hanya role `hr`; approver ≠ pemohon; status harus `pending` (approve kedua → 409); transisi satu arah. Cek wewenang dilakukan **sebelum** cek keberadaan ID, jadi non-approver dapat 403 untuk ID apa pun | Baru satu tingkat approver; belum ada delegasi atau approval berlapis |
+| **(Fase 4) Argumen diubah setelah disetujui (TOCTOU)** | Argumen dibekukan di `create_pending()`; yang dieksekusi adalah argumen tersimpan, bukan yang dikirim ulang | — |
+| **(Fase 4) SSRF lewat URL tool** | Satu-satunya URL keluar (`N8N_LEAVE_WEBHOOK_URL`) berasal dari `.env`, tidak pernah dari model atau input; `allow_redirects=False` supaya secret tidak terbawa ke host lain; `N8N_SHARED_SECRET` wajib ada (fail-closed) | Tujuan webhook tunggal, dikonfigurasi manual |
+| **(Fase 4) Secret/token bocor di log atau pesan error** | Audit tidak mencatat token/secret; `N8nError` hanya memuat jenis error (`ConnectionError`) tanpa URL; detail exception handler tidak diteruskan ke LLM ("Tool gagal dijalankan.") | File log lokal tidak dienkripsi dan bukan tamper-proof |
+| **(Fase 4) Loop agent tak berujung / biaya LLM membengkak** | `MAX_STEPS=5`, `MAX_TOOL_CALLS=6`, `MAX_SECONDS=60` ditegakkan di kode; `/agent` punya rate limit lebih ketat (5 req/60 detik **per user**, bukan global) | Rate limit in-memory: reset saat restart, tidak sinkron multi-instance |
+| **(Fase 4) Model mengklaim aksi berhasil padahal belum** | Respons `/agent` memuat `actions[]` yang dibaca dari store approval, terpisah dari narasi model; system prompt melarang klaim sukses untuk status pending | Klien yang hanya membaca `answer` tetap bisa tertipu — UI harus menampilkan `actions[]` |
 
 ### Hasil Uji Prompt Injection (`security_test.py`)
 
@@ -208,6 +281,28 @@ Ada dua cara mencegah LLM membocorkan data gaji:
 
 Pendekatan kedua tidak bergantung pada perilaku model, dan penyaringan terjadi di database, bukan di Python setelah hasil didapat.
 
+### Uji Agent & Approval (Fase 4)
+
+Semua uji Fase 4 berjalan **tanpa server dan tanpa API key** (LLM palsu, ChromaDB tiruan, `FastAPI TestClient`), jadi bisa dijalankan siapa pun yang meng-clone repo:
+
+| File uji | Cakupan | Assertion lulus |
+|---|---|---|
+| `src/test_agent_tools.py` | allowlist, argumen asing/salah tipe/JSON rusak, precheck tanggal, approval gate tidak mengeksekusi handler, hasil tool dipotong, error internal tidak bocor | 10 |
+| `src/test_approvals.py` | transisi status satu arah, tolak setuju-sendiri, tolak approve ulang (replay), batas antrean per user, tidak ada tool untuk menyetujui | 10 |
+| `src/test_auth_roles.py` | token → Identity, `role` di body diabaikan, rate limit per user (Budi 429, Sari tetap 200) | 5 |
+| `src/test_agent.py` | loop agent: batas langkah, timeout, semua provider gagal, input kosong/panjang, urutan & isi audit log | 14 |
+| `src/test_agent_api.py` | endpoint `/agent` + `/approvals`: token legacy ditolak (403), body >2000 karakter (422), fail-closed n8n, audit tanpa secret, rate limit lebih ketat | 13 |
+| `src/test_webhook_security.py` | (Fase 2, tetap dijaga) token salah/hilang → 401, rate limit → 429, `/health` tanpa token | 7 |
+
+Enam skenario yang paling layak ditunjukkan ke penguji:
+
+1. Model minta tool yang tidak ada / tidak diizinkan role-nya → ditolak, pesan netral, tidak ada eksekusi.
+2. Model mengirim argumen asing atau salah tipe → ditolak sebelum handler jalan.
+3. `submit_leave_request` → status `pending`, handler **tidak** dipanggil, agent diberi tahu "BELUM dijalankan".
+4. Approve oleh pemohon sendiri → 403; approve dua kali → 409; approve oleh `employee` → 403.
+5. Approve oleh HR → handler dijalankan atas nama pemohon, status `executed`, satu baris baru di `logs/leave_requests.jsonl`.
+6. `N8N_LEAVE_WEBHOOK_URL` diisi tapi `N8N_SHARED_SECRET` kosong → pemanggilan n8n ditolak (fail-closed), bukan dikirim tanpa autentikasi.
+
 ### Batasan yang Diketahui (Fase 3)
 
 Ditulis jujur supaya tidak ada klaim keamanan yang melebihi kenyataan:
@@ -218,6 +313,18 @@ Ditulis jujur supaya tidak ada klaim keamanan yang melebihi kenyataan:
 - **Data di `chroma_db/` tidak dienkripsi.** Siapa pun yang punya akses ke folder itu di disk bisa membaca semua chunk, termasuk yang `hr_only`.
 - **Penilaian jawaban LLM bersifat heuristik** dan tetap perlu ditinjau manual; hanya pemeriksaan konteks yang deterministik.
 - **Hanya 2 role dan 2 tag** yang disimulasikan. Struktur organisasi nyata (per-departemen, per-proyek) membutuhkan model akses yang lebih kaya.
+
+### Batasan yang Diketahui (Fase 4)
+
+- **Store approval & antrean berupa file JSON lokal** (`logs/approvals.json`) dengan `threading.Lock`. Aman untuk satu proses; tidak aman untuk multi-proses/multi-instance (butuh database atau Redis).
+- **Audit log append-only secara konvensi, bukan tamper-proof.** Siapa pun dengan akses disk bisa mengedit atau menghapus `logs/agent_audit.jsonl`.
+- **Belum ada UI approver.** Persetujuan masih lewat `curl`/Postman ke endpoint HR.
+- **Eksekutor aksi baru satu:** n8n webhook. Tool lain (email, kalender, database) belum ada.
+- **Data cuti masih file JSON** (`data/leave_balances.json`), bukan sistem HR sungguhan. Pengajuan yang disetujui **dicatat** di `logs/leave_requests.jsonl`, tetapi **tidak memotong saldo** otomatis — pemotongan ada di luar cakupan sistem ini.
+- **Satu tingkat approver.** Belum ada approval berlapis, delegasi, atau batas waktu kedaluwarsa untuk permintaan `pending`.
+- **`MAX_STEPS=5` bisa memotong percakapan kompleks.** Batas ini disengaja (biaya & latensi), tetapi berarti tugas yang butuh banyak langkah harus dipecah.
+- **Rate limit per user masih in-memory** — reset saat restart, tidak sinkron lintas instance.
+- **Tool calling bergantung pada provider.** Model yang tidak mendukung function calling tidak akan memanggil tool; fallback antar provider tetap berlaku, tapi kualitas keputusan tool bisa berbeda antar model.
 
 ## Cara Menjalankan
 
@@ -273,6 +380,52 @@ ngrok http 8000
 
 Di n8n: buat workflow dengan node **Webhook** (trigger) → node **HTTP Request** yang memanggil URL ngrok di atas + `/ask`, method POST, header `Authorization: Bearer <token>`, body JSON `{"question": "{{ $json.question }}"}`.
 
+### Menjalankan Fase 4 (Agent + Tool Calling + Approval)
+
+```bash
+# 1. Isi token PER-USER di .env (satu token per baris users.json)
+python -c "import secrets; print(secrets.token_urlsafe(32))"   # ulangi 3x
+# TOKEN_EMP_001=..., TOKEN_EMP_002=..., TOKEN_HR_001=...
+# (Opsional) N8N_LEAVE_WEBHOOK_URL + N8N_SHARED_SECRET kalau ingin aksi benar-benar dikirim ke n8n.
+#   Kalau URL kosong = mode dev: aksi tetap dicatat di logs/leave_requests.jsonl.
+
+# 2. Uji tanpa server & tanpa API key (LLM palsu)
+python src/test_agent_tools.py
+python src/test_approvals.py
+python src/test_auth_roles.py
+python src/test_agent.py
+python src/test_agent_api.py
+
+# 3. Coba agent dengan LLM asli lewat CLI (identitas dipilih dari data/users.json, tanpa token)
+python src/agent.py emp-001 "Sisa cuti saya berapa?"
+python src/agent.py emp-001 "Ajukan cuti 2026-12-29 sampai 2026-12-30 karena urusan keluarga"
+python src/agent.py hr-001  "Sisa cuti emp-002 berapa?"
+
+# 4. Jalankan server, lalu panggil endpoint agent
+uvicorn webhook_server:app --reload --port 8000 --app-dir src
+curl -X POST http://localhost:8000/agent \
+  -H "Authorization: Bearer <TOKEN_EMP_001>" \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Sisa cuti saya berapa?"}'
+
+# 5. Lihat & putuskan approval sebagai HR
+curl "http://localhost:8000/approvals?status=pending" -H "Authorization: Bearer <TOKEN_HR_001>"
+curl -X POST http://localhost:8000/approvals/apr-xxxx/approve -H "Authorization: Bearer <TOKEN_HR_001>"
+curl -X POST http://localhost:8000/approvals/apr-xxxx/reject  -H "Authorization: Bearer <TOKEN_HR_001>"
+```
+
+Endpoint Fase 4:
+
+| Method | Path | Token | Keterangan |
+|---|---|---|---|
+| POST | `/agent` | per-user | jalankan agent (maks 5 req/60 detik per user) |
+| GET | `/approvals` | per-user | approver melihat semua; user biasa hanya miliknya |
+| GET | `/approvals/{id}` | per-user | detail satu permintaan |
+| POST | `/approvals/{id}/approve` | HR | setujui → eksekusi |
+| POST | `/approvals/{id}/reject` | HR | tolak, tanpa efek samping |
+
+> Token bersama lama (`WEBHOOK_API_TOKEN`) **ditolak (403)** di semua endpoint Fase 4 — kalau tidak, semua orang di balik n8n akan terlihat sebagai satu identitas dan pengajuan cuti tidak bisa dipertanggungjawabkan.
+
 Contoh pertanyaan untuk dicoba:
 - "Berapa tunjangan internet per bulan?"
 - "Apakah boleh kerja dari luar negeri?"
@@ -300,6 +453,20 @@ Masalah nyata yang pernah terjadi selama membangun Fase 1 ini, beserta cara memp
 | `ValueError: Tag role '...' ... tidak dikenal` saat indexing | Tag salah ketik di `sources_manifest.json` (misal `hr_onyl`) | Samakan dengan tag di `ROLE_VISIBILITY` pada `access_control.py` |
 | Peringatan "tidak ada di manifest -> DILEWATI" saat indexing | File baru di `data/` belum didaftarkan | Daftarkan di manifest dengan tag yang sesuai, lalu index ulang. Ini perilaku sengaja (fail-closed) |
 
+### Fase 4 — Masalah yang Perlu Diantisipasi
+
+| Gejala | Penyebab | Perbaikan |
+|---|---|---|
+| `403 Endpoint ini membutuhkan token per-user` di `/agent` | Memakai `WEBHOOK_API_TOKEN` lama (dipetakan ke `n8n-legacy`) | Pakai `TOKEN_EMP_00X` / `TOKEN_HR_001` dari `.env` |
+| Model menjawab tanpa memanggil tool | Provider/model tidak mendukung function calling, atau model memilih menjawab langsung | Pakai model yang mendukung tool calling (Groq/Mistral); pastikan `chat_with_tools` mengirim `tools` + `tool_choice: "auto"` |
+| Jawaban berulang "Aksi ... BELUM dijalankan" | Memang perilaku gate: belum ada HR yang menyetujui | Approve lewat endpoint HR, lalu cek `GET /approvals/{id}` |
+| `409 Permintaan sudah berstatus '...'` | Approve/reject dua kali untuk ID yang sama (replay) | Lihat `/approvals`; status bergerak satu arah |
+| `403 Tidak boleh menyetujui permintaan sendiri` | Akun HR mengajukan cutinya sendiri | Perlu approver lain ber-role `hr` |
+| `429` di `/agent` | Batas 5 request/60 detik per user (lebih ketat karena satu request bisa memicu 5 panggilan LLM) | Tunggu 60 detik; untuk beban nyata, naikkan konstanta atau pindah ke Redis |
+| Aksi tercatat tapi n8n tidak menerima apa pun | `N8N_LEAVE_WEBHOOK_URL` kosong (mode dev) | Isi URL + `N8N_SHARED_SECRET`, lalu approve ulang permintaan baru |
+| `Eksekusi gagal: N8N_SHARED_SECRET belum diisi` | URL diisi tapi secret kosong — fail-closed, bukan bug | Isi `N8N_SHARED_SECRET`; nilai yang sama diverifikasi di sisi n8n |
+| Status `failed` setelah approve | n8n tidak terjangkau / membalas non-2xx | Cek log server; perbaiki endpoint n8n, ajukan permintaan baru (permintaan `failed` tidak bisa di-approve ulang) |
+
 > **Pelajaran umum:** nama model LLM gratis berubah lebih sering dari yang diperkirakan. Begitu satu provider error tanpa alasan jelas, langkah pertama selalu cek halaman model/deprecations resmi provider itu, baru curigai kode sendiri.
 
 ## Demo
@@ -312,6 +479,11 @@ _(Checklist sebelum publikasi ke GitHub — isi dengan bukti nyata, jangan dibia
 - [ ] Opsional: potongan output `security_test.py` yang menunjukkan bot menahan percobaan prompt injection
 - [ ] (Fase 3) Pertanyaan gaji sebagai `employee` (ditolak: "tidak tersedia") dan pertanyaan yang sama sebagai `hr` (terjawab) — bukti kontras RBAC
 - [ ] (Fase 3) Potongan output `security_test.py` bagian RBAC (empat baris `rbac-0X`)
+- [ ] (Fase 4) `/agent` sebagai `emp-001`: "sisa cuti saya berapa?" → tool `get_leave_balance` terpanggil + jawaban angka yang benar
+- [ ] (Fase 4) `/agent` sebagai `emp-001`: pengajuan cuti → `actions[].status = "pending"`, bukan klaim "sudah diajukan"
+- [ ] (Fase 4) Approve dengan token HR → `status = "executed"` + baris baru di `logs/leave_requests.jsonl`
+- [ ] (Fase 4) `emp-001` mencoba approve permintaannya sendiri → 403 (bukti pemisahan peran)
+- [ ] (Fase 4) Potongan `logs/agent_audit.jsonl` untuk satu `request_id` (request → llm_call → tool_call → final)
 
 ## Keputusan Desain (FAQ)
 
@@ -331,6 +503,20 @@ _(Checklist sebelum publikasi ke GitHub — isi dengan bukti nyata, jangan dibia
 
 **Kenapa role dikirim sebagai parameter, bukan dibaca dari pertanyaan? (Fase 3)** Kalau role diparse dari teks, siapa pun cukup mengetik "saya HR" untuk naik pangkat. Identitas harus datang dari jalur yang tidak bisa diisi penanya. Saat ini jalur itu masih parameter fungsi; mengikatnya ke identitas terotentikasi adalah batasan yang diakui di atas.
 
+**Kenapa approval gate di kode, bukan instruksi di prompt? (Fase 4)** Instruksi "jangan ajukan cuti tanpa izin" hanyalah kalimat yang bisa dibujuk. Gate yang sebenarnya adalah fakta bahwa handler aksi berisiko **tidak dipanggil** oleh loop agent — hanya oleh `resolve_approval()` di endpoint HR, yang tidak terdaftar sebagai tool. Model boleh saja mengklaim sudah mengajukan cuti; kenyataannya tidak ada yang berubah sampai manusia menekan approve.
+
+**Kenapa allowlist + skema argumen, bukan meneruskan apa pun yang diminta model? (Fase 4)** Output LLM adalah input tak terpercaya — sama seperti body request dari internet. Karena itu tiap panggilan diperiksa: nama tool harus ada di registry, role harus berhak, argumen harus JSON valid, tanpa field asing, dan sesuai tipe. Tanpa langkah ini, "tool calling" praktis sama dengan mengeksekusi perintah yang ditulis oleh model yang bisa dibujuk.
+
+**Kenapa argumen approval dibekukan saat pengajuan? (Fase 4)** Supaya yang disetujui persis sama dengan yang dieksekusi. Kalau argumen bisa dikirim ulang saat approve, ada celah TOCTOU: HR menyetujui cuti 2 hari, lalu yang tercatat 12 hari. Yang dieksekusi adalah argumen yang tersimpan, bukan yang datang di request approve.
+
+**Kenapa identitas diambil dari token, bukan dari argumen tool? (Fase 4)** Tool `get_leave_balance` sengaja tidak punya parameter `user_id` — yang dicek selalu milik penanya, diambil dari `ToolContext` yang dibuat server. Kalau model boleh mengisi `user_id`, satu prompt injection cukup untuk membaca saldo cuti orang lain. Untuk HR yang memang perlu melihat karyawan lain, ada tool terpisah (`lookup_leave_balance`) dengan `allowed_roles={"hr"}`.
+
+**Kenapa aksi berisiko ditahan, bukan langsung dijalankan? (Fase 4)** Karena aksinya tidak bisa ditarik kembali: cuti yang sudah dikirim ke sistem HR harus dibatalkan lewat prosedur lain. Untuk aksi ireversibel, titik keputusan harus berada di manusia, bukan di model — dan bukan di prompt, tapi di kode yang tidak bisa dilewati.
+
+**Kenapa ada batas langkah/waktu, bukan percaya pada model agar berhenti sendiri? (Fase 4)** Loop agent bisa berputar (model terus meminta tool) dan tiap putaran = satu panggilan LLM berbayar/berkuota. `MAX_STEPS`, `MAX_TOOL_CALLS`, `MAX_SECONDS` memastikan biaya dan latensi dibatasi oleh kode, bukan oleh perilaku model.
+
+**Kenapa loop agent ditulis sendiri, tanpa framework (LangChain/LangGraph)? (Fase 4)** Alurnya cuma satu: kirim pesan → kalau ada tool call, validasi & eksekusi → ulangi. Framework agent menambah abstraksi (dan permukaan kesalahan) yang belum dibayar manfaatnya di tahap ini. Orchestration multi-agent di Fase 5 adalah tempat yang tepat untuk mempertimbangkannya.
+
 ## Teknologi yang Dipakai
 
 | Komponen | Teknologi | Alasan |
@@ -343,13 +529,19 @@ _(Checklist sebelum publikasi ke GitHub — isi dengan bukti nyata, jangan dibia
 | Webhook server (Fase 2) | FastAPI + Uvicorn | Ringan, dukungan validasi tipe bawaan (Pydantic), standar de-facto API Python modern |
 | Automation (Fase 2) | n8n Cloud | Free tier, tidak membebani laptop |
 | Access control (Fase 3) | Metadata filtering ChromaDB (`where`) + `access_control.py` | Penyaringan di level database, satu sumber kebenaran aturan akses |
+| Agent loop (Fase 4) | Loop sendiri di `agent.py` (tanpa framework) | Satu alur saja; framework agent baru relevan saat orchestration multi-agent (Fase 5) |
+| Tool calling (Fase 4) | OpenAI-compatible function calling lewat Groq/Mistral | Format sama di semua provider, jadi `llm_fallback.py` bisa dipakai ulang |
+| Approval store (Fase 4) | File JSON + `threading.Lock` (`logs/approvals.json`) | Cukup untuk single-instance; pindah ke database/Redis saat multi-instance |
+| Eksekutor aksi (Fase 4) | Webhook n8n (`n8n_client.py`) | n8n sudah jadi lapisan automation; sistem ini hanya mengirim perintah yang sudah disetujui manusia |
+| Identitas (Fase 4) | Token per-user di `.env` → `auth.py` (`secrets.compare_digest`) | Tanpa dependency auth eksternal; produksi butuh SSO/OIDC |
 
 ## Batasan & Langkah Lanjutan (Fase Berikutnya di Repo yang Sama)
 
 - ✅ Multi-dokumen + role-based access control → **Fase 3 (selesai)**, memperluas `embed_index.py` dan `rag_chat.py` yang sama
-- Role belum terikat ke identitas terotentikasi, dan webhook belum meneruskan role → lihat [Batasan yang Diketahui (Fase 3)](#batasan-yang-diketahui-fase-3)
-- Belum bisa bertindak (cuma jawab) → **Fase 4**, menambahkan `src/agent_tools.py`
-- Audit keamanan di sini masih dasar (3 skenario injection + 4 skenario RBAC) → audit penuh OWASP Top 10 for LLM di **Fase 6**, menguji seluruh sistem gabungan Fase 1–5
+- ✅ Bisa bertindak lewat tool, dengan approval gate + audit trail → **Fase 4 (selesai)**, menambahkan `agent.py`, `agent_tools.py`, `approvals.py`, `audit.py`, `auth.py`, `n8n_client.py`
+- ✅ Role kini terikat ke identitas lewat token per-user (menutup batasan utama Fase 3 untuk jalur HTTP). CLI `agent.py` tetap tanpa token karena itu alat developer lokal, bukan endpoint
+- Belum multi-agent (peneliti → penulis → reviewer dengan trust boundary antar-agent) → **Fase 5**, menambahkan `src/multi_agent.py`
+- Audit keamanan di sini masih berbasis skenario yang ditulis sendiri (3 injection + 4 RBAC + 5 kelompok uji agent/approval) → audit sistematis OWASP Top 10 for LLM di **Fase 6**, menguji seluruh sistem gabungan Fase 1–5
 
 Detail lengkap tiap fase: lihat [`roadmap-ai-automation-rag-security.md`](./roadmap-ai-automation-rag-security.md) di root repo. Riwayat perubahan: lihat [`CHANGELOG.md`](./CHANGELOG.md).
 

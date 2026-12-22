@@ -14,30 +14,45 @@ Fokus: membangun **satu sistem AI yang terus bertumbuh** — cepat (automation),
 
 **Fase 1 — Fondasi RAG:** ✅ Selesai dibangun, diuji (3 skenario prompt injection, hasil tercatat), dan pemahamannya sudah diverifikasi lewat kuis mandiri (8 soal, semua konsep inti terjawab).
 
-**Fase 2 — Secure Webhook Agent:** ✅ Kode sudah dibangun lengkap (`webhook_server.py` + `test_webhook_security.py`), logikanya sudah diverifikasi lewat uji terisolasi. **Belum** dijalankan end-to-end oleh user dengan n8n/ngrok sungguhan — itu langkah praktik yang masih perlu dilakukan sebelum fase ini benar-benar ditutup (push + git tag `v0.2-webhook-agent`).
+**Fase 2 — Secure Webhook Agent:** ✅ Kode selesai dan uji lapisan HTTP lulus. **Belum** dijalankan end-to-end dengan n8n/ngrok sungguhan oleh user — itu langkah praktik yang masih terbuka, tag `v0.2-webhook-agent` belum dibuat.
 
-**Fase 3–7:** Belum dimulai.
+**Fase 3 — Multi-Source RAG + Role-Based Access:** ✅ Selesai (kode, 4 skenario RBAC, README, tag `v0.3-multi-source-rbac`).
+
+**Fase 4 — AI Agent + Tool/Function Calling:** ✅ Kode selesai (agent loop, 4 tool, approval gate, audit trail, token per-user, endpoint `/agent` + `/approvals`), 52 assertion lulus tanpa server/API key, README + CHANGELOG diperbarui, tag `v0.4-agent-tool-calling`. **Yang belum:** pemahaman user belum diverifikasi lewat kuis, dan uji end-to-end dengan n8n sungguhan (`N8N_LEAVE_WEBHOOK_URL`) belum dilakukan.
+
+**Fase 5–7:** Belum dimulai. Berikutnya: Fase 5 (multi-agent: peneliti → penulis → reviewer, trust boundary antar-agent).
 
 **File yang sudah ada di repo saat ini:**
 ```
 project-01-rag-faq-bot/
 ├── README.md, CHANGELOG.md, roadmap-ai-automation-rag-security.md (file ini)
 ├── .env.example, .gitignore, requirements.txt
-├── data/kebijakan_kerja_jarak_jauh.md
+├── data/
+│   ├── kebijakan_kerja_jarak_jauh.md, info_gaji_karyawan.md
+│   ├── sources_manifest.json          (tag dokumen: all / hr_only)
+│   ├── users.json                     (3 user uji + nama env token-nya)
+│   └── leave_balances.json            (saldo cuti fiktif)
+├── logs/                              (agent_audit.jsonl, approvals.json, leave_requests.jsonl — gitignored)
 └── src/
     ├── embed_index.py, llm_fallback.py, rag_chat.py, security_test.py   (Fase 1)
-    └── webhook_server.py, test_webhook_security.py                      (Fase 2)
+    ├── webhook_server.py, test_webhook_security.py                      (Fase 2)
+    ├── access_control.py                                                (Fase 3)
+    └── agent.py, agent_tools.py, approvals.py, audit.py, auth.py,
+        n8n_client.py, test_agent*.py, test_approvals.py, test_auth_roles.py  (Fase 4)
 ```
 
 **Keputusan teknis penting yang sudah diambil** (supaya tidak perlu diulang kalau ditanyakan lagi):
 - Model LLM default: Groq → `openai/gpt-oss-120b`, Cerebras → `qwen-3.8-27b` (keduanya sudah diverifikasi ke dokumentasi resmi masing-masing per November 2026, menggantikan model lama yang ternyata sudah deprecated)
 - Token webhook divalidasi dengan `secrets.compare_digest()`, bukan `==` (tahan timing attack)
-- Rate limit webhook: in-memory sliding window, 10 request/60 detik, per-token (saat ini praktis global karena baru 1 token)
-- **Belum pernah benar-benar di-`git push`** ke GitHub oleh user — repo masih lokal
+- Rate limit: in-memory sliding window, 10 request/60 detik per user; `/agent` lebih ketat (5/60 detik) karena satu request bisa memicu sampai 5 panggilan LLM
+- Identitas (Fase 4) datang dari **token per-user** (`data/users.json` → `TOKEN_EMP_001` dst.), bukan dari body request; token bersama lama hanya untuk `/ask` dan selalu role `employee`
+- Aksi berisiko (`submit_leave_request`) **tidak pernah** dieksekusi oleh loop agent: `execute_tool` hanya membuat entri `pending`, handler asli dipanggil `resolve_approval()` dari endpoint HR. Argumen dibekukan saat pengajuan (anti-TOCTOU)
+- Store approval & audit = file JSON/JSONL lokal + `threading.Lock` (single-instance); belum database
 
 **Yang belum diputuskan / masih jadi pertanyaan terbuka:**
 - Nama final repo (tetap `project-01-rag-faq-bot` atau rename)
-- Kapan mulai setup akun n8n Cloud + ngrok untuk uji Fase 2 end-to-end
+- Kapan uji end-to-end Fase 2 & Fase 4 dengan n8n Cloud + ngrok sungguhan (kode sudah siap; `N8N_LEAVE_WEBHOOK_URL` + `N8N_SHARED_SECRET` tinggal diisi)
+- Apakah pemahaman Fase 4 diverifikasi lewat kuis seperti Fase 1 sebelum masuk Fase 5
 
 ---
 
@@ -176,7 +191,7 @@ Perluas `security_test.py` dengan 2 skenario baru khusus webhook:
 ### Deliverable
 Workflow n8n yang menerima pertanyaan via webhook, diproses oleh `RagChatBot` Fase 1 yang **sama persis** (bisa dibuktikan dengan diff: `rag_chat.py` tidak berubah), dibalas dengan autentikasi token — plus entri baru di `CHANGELOG.md` (`v0.2-webhook-agent`) dan README yang diupdate.
 
-## Fase 3 — + Multi-Source RAG dengan Role-Based Access
+## Fase 3 — + Multi-Source RAG dengan Role-Based Access ✅ (Selesai)
 **Tujuan:** Memperluas retrieval dari satu dokumen jadi banyak dokumen dengan kontrol akses bertingkat — modifikasi langsung ke `embed_index.py` dan `rag_chat.py` yang sudah ada, bukan sistem baru.
 
 - **Skill RAG:** metadata filtering, retrieval dari banyak dokumen/sumber, re-ranking hasil
@@ -184,7 +199,7 @@ Workflow n8n yang menerima pertanyaan via webhook, diproses oleh `RagChatBot` Fa
 - **Tools:** ChromaDB dengan metadata (sudah dipakai sejak Fase 1), LangChain retriever filtering
 - **Deliverable:** Sistem yang sama dari Fase 1–2, sekarang bisa menjawab dari multi-dokumen dengan role-based filtering, dibuktikan lewat 2 role user berbeda
 
-## Fase 4 — + AI Agent dengan Tool/Function Calling
+## Fase 4 — + AI Agent dengan Tool/Function Calling ✅ (Selesai)
 **Tujuan:** Bot yang sudah bisa menjawab sekarang bisa **bertindak** — dibangun di atas `llm_fallback.py` Fase 1 (ditambah dukungan tool-calling, bukan ditulis ulang dari nol).
 
 - **Skill Automation + RAG gabung:** agent memanggil tools (kirim email, cek database, buat entry kalender) lewat `src/agent_tools.py`
